@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Dino — Simple Clone</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    :root {
+      --bg: #f7f7f7;
+      --ground: #5d5d5d;
+      --dino: #222;
+      --cactus: #2e8b57;
+      --cloud: #cfcfcf;
+      --text: #333;
+    }
+    html,body { height:100%; margin:0; font-family:system-ui,Segoe UI,Roboto,Arial; background:var(--bg); color:var(--text); }
+    #gameWrap { display:flex; align-items:center; justify-content:center; height:100vh; padding:20px; box-sizing:border-box; }
+    canvas { background: linear-gradient(#fff, #f1f1f1); border-radius:8px; box-shadow:0 6px 20px rgba(0,0,0,0.08); max-width:100%; height:auto; display:block; }
+    .ui {
+      width:740px; max-width:100%; margin-top:12px; display:flex; justify-content:space-between; align-items:center;
+    }
+    .info { font-size:14px; color:#666; }
+    .score { font-weight:700; font-size:16px; }
+    .hint { color:#888; font-size:13px; }
+    button { background:#fff; border:1px solid #ddd; padding:6px 10px; border-radius:6px; cursor:pointer; }
+    @media (max-width:720px){
+      .ui { flex-direction:column; gap:8px; align-items:flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <div id="gameWrap" role="main">
+    <div>
+      <canvas id="game" width="740" height="200" aria-label="Dinosaur game"></canvas>
+      <div class="ui" aria-hidden="false">
+        <div class="info">
+          <div class="score">Score: <span id="score">0</span> &nbsp; | &nbsp; High: <span id="high">0</span></div>
+          <div class="hint">Controls: Space / Up to jump — click or tap screen for mobile</div>
+        </div>
+        <div>
+          <button id="restart">Restart</button>
+          <button id="toggleSound">Sound: On</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const highEl = document.getElementById('high');
+  const restartBtn = document.getElementById('restart');
+  const toggleSoundBtn = document.getElementById('toggleSound');
+
+  // Settings
+  const WIDTH = canvas.width;
+  const HEIGHT = canvas.height;
+  const GROUND_Y = HEIGHT - 30;
+  const GRAVITY = 0.9;
+  let gameSpeed = 6;
+  let spawnTimer = 0;
+  let spawnInterval = 90; // frames
+  let frame = 0;
+  let running = false;
+  let soundOn = true;
+
+  // Score
+  let score = 0;
+  const HIGH_KEY = 'dino_clone_highscore';
+  let highScore = parseInt(localStorage.getItem(HIGH_KEY) || '0', 10);
+  highEl.textContent = highScore;
+
+  // Sounds (simple beep using WebAudio)
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let audioCtx = null;
+  function beep(volume = 0.02, freq = 600, type = 'sine', duration = 0.06) {
+    if (!soundOn) return;
+    if (!AudioCtx) return;
+    if (!audioCtx) audioCtx = new AudioCtx();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    g.gain.value = volume;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start();
+    setTimeout(()=>{ o.stop(); }, duration * 1000);
+  }
+
+  // Player (dinosaur)
+  const dino = {
+    x: 50,
+    y: GROUND_Y - 40,
+    w: 44,
+    h: 40,
+    vy: 0,
+    onGround: true,
+    jumpStrength: -15,
+    ducking: false,
+    draw() {
+      ctx.save();
+      // body
+      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--dino');
+      // simple pixel-ish dino using rectangles for a nostalgic look
+      ctx.fillRect(this.x, this.y, this.w, this.h);
+      // eye
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(this.x + 28, this.y + 10, 6, 6);
+      // leg (animated)
+      const legOffset = Math.sin(frame / 5) * 3;
+      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--dino');
+      ctx.fillRect(this.x + 6, this.y + this.h - 6 + legOffset, 8, 6);
+      ctx.fillRect(this.x + 28, this.y + this.h - 6 - legOffset, 8, 6);
+      ctx.restore();
+    },
+    update() {
+      this.vy += GRAVITY;
+      this.y += this.vy;
+      if (this.y + this.h >= GROUND_Y) {
+        this.y = GROUND_Y - this.h;
+        this.vy = 0;
+        this.onGround = true;
+      } else {
+        this.onGround = false;
+      }
+    },
+    jump() {
+      if (this.onGround) {
+        this.vy = this.jumpStrength;
+        this.onGround = false;
+        beep(0.02, 700, 'sine', 0.08);
+      }
+    }
+  };
+
+  // Obstacles (cacti)
+  class Cactus {
+    constructor(speed) {
+      this.w = 14 + Math.round(Math.random() * 16);
+      this.h = 30 + Math.round(Math.random() * 30);
+      this.x = WIDTH + 20;
+      this.y = GROUND_Y - this.h;
+      this.speed = speed;
+      this.passed = false;
+    }
+    update() {
+      this.x -= this.speed;
+    }
+    draw() {
+      ctx.save();
+      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--cactus');
+      // simple stylized cactus (rect + 2 arms)
+      ctx.fillRect(this.x, this.y, this.w, this.h);
+      // left arm
+      ctx.fillRect(this.x - Math.min(8, this.w/2), this.y + 6, Math.min(6, this.w/2), 6);
+      // right arm
+      ctx.fillRect(this.x + this.w, this.y + 10, Math.min(6, this.w/2), 6);
+      ctx.restore();
+    }
+  }
+
+  // Clouds (background)
+  class Cloud {
+    constructor() {
+      this.x = WIDTH + Math.random() * 300;
+      this.y = 20 + Math.random() * 50;
+      this.w = 40 + Math.random() * 70;
+      this.h = 20 + Math.random() * 20;
+      this.speed = 1 + Math.random() * 1.2;
+    }
+    update() { this.x -= this.speed; }
+    draw() {
+      ctx.save();
+      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--cloud');
+      ctx.beginPath();
+      ctx.ellipse(this.x, this.y, this.w * 0.6, this.h * 0.6, 0, 0, 2*Math.PI);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Game state containers
+  let obstacles = [];
+  let clouds = [];
+  let gameOver = false;
+
+  function reset() {
+    obstacles = [];
+    clouds = [];
+    frame = 0;
+    score = 0;
+    gameSpeed = 6;
+    spawnInterval = 90;
+    spawnTimer = 0;
+    gameOver = false;
+    dino.y = GROUND_Y - dino.h;
+    dino.vy = 0;
+    running = false;
+    scoreEl.textContent = score;
+  }
+
+  function spawnObstacle() {
+    // sometimes spawn groups
+    const gap = Math.random() < 0.15 ? 120 + Math.random() * 100 : 0;
+    obstacles.push(new Cactus(gameSpeed + Math.random() * 1.5));
+    if (gap > 0) {
+      setTimeout(() => {
+        obstacles.push(new Cactus(gameSpeed + Math.random() * 1.5));
+      }, 120);
+    }
+  }
+
+  function spawnCloud() {
+    clouds.push(new Cloud());
+  }
+
+  function update() {
+    if (gameOver) return;
+
+    frame++;
+    // Start running on first input; otherwise it waits for input to start
+    if (!running) {
+      // show idle animation but no obstacles
+      dino.update();
+      return;
+    }
+
+    // increase difficulty slowly
+    if (frame % 300 === 0) {
+      gameSpeed += 0.5;
+      if (spawnInterval > 52) spawnInterval -= 4;
+    }
+
+    // spawn obstacles
+    spawnTimer++;
+    if (spawnTimer >= spawnInterval) {
+      spawnTimer = 0;
+      spawnObstacle();
+    }
+
+    // spawn clouds occasionally
+    if (frame % 180 === 0) spawnCloud();
+
+    // update entities
+    dino.update();
+    obstacles.forEach(o => o.update());
+    clouds.forEach(c => c.update());
+
+    // remove off-screen
+    obstacles = obstacles.filter(o => o.x + o.w > -20);
+    clouds = clouds.filter(c => c.x + c.w > -20);
+
+    // score
+    score += 0.1 * (gameSpeed / 6);
+    scoreEl.textContent = Math.floor(score);
+
+    // check passed obstacles to increment little beep
+    obstacles.forEach(o => {
+      if (!o.passed && o.x + o.w < dino.x) {
+        o.passed = true;
+        beep(0.01, 900, 'square', 0.04);
+      }
+    });
+
+    // collisions
+    for (let o of obstacles) {
+      if (rectsOverlap(dino, o)) {
+        endGame();
+        break;
+      }
+    }
+  }
+
+  function rectsOverlap(a, b) {
+    return !(a.x + a.w < b.x || a.x > b.x + b.w || a.y + a.h < b.y || a.y > b.y + b.h);
+  }
+
+  function endGame() {
+    gameOver = true;
+    running = false;
+    beep(0.06, 120, 'sawtooth', 0.12);
+    // update high score
+    const finalScore = Math.floor(score);
+    if (finalScore > highScore) {
+      highScore = finalScore;
+      localStorage.setItem(HIGH_KEY, String(highScore));
+      highEl.textContent = highScore;
+    }
+  }
+
+  function draw() {
+    // clear
+    ctx.clearRect(0, 0, WIDTH, HEIGHT);
+
+    // sky (subtle)
+    const grad = ctx.createLinearGradient(0,0,0,HEIGHT);
+    grad.addColorStop(0, '#ffffff');
+    grad.addColorStop(1, '#f1f1f1');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0,0,WIDTH,HEIGHT);
+
+    // clouds
+    clouds.forEach(c => c.draw());
+
+    // ground
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--ground');
+    ctx.fillRect(0, GROUND_Y, WIDTH, HEIGHT - GROUND_Y);
+
+    // ground stripe for parallax
+    for (let i = 0; i < WIDTH; i += 20) {
+      ctx.fillStyle = '#6f6f6f';
+      const y = GROUND_Y + ((i + frame) % 40 < 20 ? 2 : 4);
+      ctx.fillRect(i, y, 10, 2);
+    }
+
+    // obstacles
+    obstacles.forEach(o => o.draw());
+
+    // dino
+    dino.draw();
+
+    // overlay messages
+    if (!running && !gameOver) {
+      ctx.fillStyle = '#555';
+      ctx.font = '14px system-ui,Arial';
+      ctx.fillText('Press SPACE or tap to start', WIDTH - 220, 30);
+    }
+
+    if (gameOver) {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(0, 0, WIDTH, HEIGHT);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 28px system-ui,Arial';
+      ctx.textAlign = 'center';
+      ctx.fillText('GAME OVER', WIDTH/2, HEIGHT/2 - 6);
+      ctx.font = '16px system-ui,Arial';
+      ctx.fillText('Press Restart or Space to play again', WIDTH/2, HEIGHT/2 + 20);
+      ctx.textAlign = 'start';
+    }
+  }
+
+  function loop() {
+    update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // Input
+  function onKey(e) {
+    if (e.code === 'Space' || e.code === 'ArrowUp') {
+      e.preventDefault();
+      if (gameOver) {
+        reset();
+        running = true;
+      } else {
+        if (!running) running = true;
+        dino.jump();
+      }
+    }
+    if (e.code === 'KeyD') { // debug: spawn cactus
+      obstacles.push(new Cactus(gameSpeed));
+    }
+  }
+
+  function onClick() {
+    if (gameOver) {
+      reset();
+      running = true;
+    } else {
+      if (!running) running = true;
+      dino.jump();
+    }
+  }
+
+  // touch support
+  let touchStartTime = 0;
+  function onTouchStart(e) {
+    e.preventDefault();
+    touchStartTime = Date.now();
+    onClick();
+  }
+  function onTouchEnd(e) {
+    e.preventDefault();
+    // could implement duck on long press later
+  }
+
+  // restart button
+  restartBtn.addEventListener('click', () => {
+    reset();
+    running = true;
+  });
+
+  toggleSoundBtn.addEventListener('click', () => {
+    soundOn = !soundOn;
+    toggleSoundBtn.textContent = 'Sound: ' + (soundOn ? 'On' : 'Off');
+    if (soundOn && audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  });
+
+  // helpers
+  document.addEventListener('keydown', onKey);
+  canvas.addEventListener('click', onClick);
+  canvas.addEventListener('touchstart', onTouchStart, {passive:false});
+  canvas.addEventListener('touchend', onTouchEnd, {passive:false});
+
+  // initial clouds
+  for (let i=0;i<3;i++) clouds.push(new Cloud());
+
+  // start the loop
+  reset();
+  loop();
+
+  // expose for debugging (optional)
+  window.__dino = { reset, obstacles, dino };
+
+})();
+</script>
+</body>
+</html>
